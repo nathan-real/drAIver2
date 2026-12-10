@@ -411,6 +411,14 @@ Le vrai test se fait dans le jeu, car un bon score sur des images enregistrées 
 
 | Fichier | Rôle |
 |---|---|
+| `rl/` | **Apprentissage par renforcement** : vision (route, barrières, vitesse), récompenses, environnement, réseau acteur-critique, PPO, simulateur de test (voir la section 12) |
+| `train_rl.py` | **Entraînement par renforcement** à partir de `model.pth` |
+| `play_rl.py` | **Conduite par le modèle RL** (équivalent de `main.py`, avec accélérateur et frein) |
+| `calibrate.py` | **Calibration** de la couleur de la route et de l'échelle de vitesse, à faire avant `train_rl.py` |
+| `debug_vision.py` | **Affiche ce que la vision détecte** (route, barrières, vitesse), pour vérifier et régler |
+| `tests/test_rl.py` | **Tests** du module RL, sans avoir besoin du jeu |
+| `RECAP_RL.txt` | **Récapitulatif technique** de tout ce qui a été ajouté pour le RL, écrit pour être lu par une IA |
+| `model_rl.pth` | **Modèle RL** (créé par `train_rl.py`) |
 | `main.py` | **Conduite par l'IA** : capture l'écran, prédit la direction et commande la manette virtuelle. Contient aussi le mode manuel aux flèches |
 | `recorder.py` | **Enregistrement** du dataset, déclenché par la touche carré |
 | `train.py` | **Entraînement** du modèle |
@@ -453,4 +461,55 @@ model.py ───────┼──► train.py ──► model.pth, loss.pn
 1. **Prédire l'accélérateur**, en ajoutant une deuxième sortie au réseau.
 2. **Empiler les 2 ou 3 dernières images** en entrée, pour que le modèle perçoive le mouvement.
 3. **Enrichir le dataset** avec plus de virages serrés, d'autres décors, ou d'autres moments de la journée.
-4. **Passer à l'apprentissage par renforcement**, l'objectif final : l'IA apprendrait seule par essais et erreurs, à partir d'une récompense, comme le temps passé sur la route. Le modèle actuel pourrait lui servir de point de départ.
+4. **Passer à l'apprentissage par renforcement**, l'objectif final : l'IA apprendrait seule par essais et erreurs, à partir d'une récompense, comme le temps passé sur la route. Le modèle actuel pourrait lui servir de point de départ. **Mis en place dans la section 12.**
+
+---
+
+## 12. L'apprentissage par renforcement
+
+> **État :** le code est écrit et testé sur un simulateur et sur la capture de référence de `settings/`. Il n'a **pas encore été essayé dans le vrai jeu**. Le détail technique complet est dans `RECAP_RL.txt`.
+
+### Le principe
+
+En apprentissage supervisé, le modèle imite un conducteur. Ici l'agent **conduit lui-même** : il reçoit une récompense quand il fait bien, une punition quand il fait mal, et ajuste son comportement pour maximiser ses récompenses. Il ne part pas de zéro : le modèle de `model.pth` lui sert de point de départ, il sait déjà suivre la route.
+
+Tout est calculé **à partir de l'image seule**, sans jamais lire les données internes du jeu, pour que la méthode reste applicable à n'importe quel jeu de course.
+
+### Récompenses et punitions
+
+| Situation | Signal | Comment elle est détectée |
+|---|---|---|
+| Conduite rapide sur la route | Récompense | Vitesse estimée, multipliée par la qualité de position sur la route |
+| Conduite trop lente | Malus | Vitesse estimée sous 25 % de la vitesse maximale |
+| Sortie de route | Punition à chaque image, puis fin de l'épisode après ~0,7 s | La couleur de l'asphalte disparaît à côté des roues |
+| Barrière touchée | Punition plus forte, puis fin de l'épisode | Pixels sombres et bruns (le bois) juste à côté de la voiture |
+| Voiture à l'arrêt ~3 s | Fin de l'épisode | Vitesse estimée proche de zéro |
+
+La **vitesse** vient du défilement du sol d'une image à l'autre (flux optique), pas du compteur du jeu : le compteur est différent dans chaque jeu, alors que le mouvement de la route se voit partout. Pour cela, le modèle reçoit **les 4 dernières images** empilées au lieu d'une seule.
+
+Tous les poids de récompense sont dans `RewardConfig` (`rl/config.py`). C'est là qu'on règle l'équilibre : si la vitesse rapporte trop l'agent prend des risques, si les sorties coûtent trop il n'ose plus accélérer.
+
+### Du modèle supervisé à l'agent RL
+
+Le réseau garde la même architecture, avec deux changements : la première couche reçoit 4 images (12 canaux au lieu de 3), et il a trois sorties (direction, accélérateur, frein). Les poids de `model.pth` sont copiés pour l'image courante et mis à **zéro** pour les images passées : au départ, l'agent donne **exactement la même direction que le modèle supervisé** (vérifié par un test). Ensuite l'algorithme PPO l'améliore. Un second réseau, le *critique*, apprend à juger les situations ; il s'entraîne seul pendant les 3 premières mises à jour pour ne pas dégrader l'acteur.
+
+Après une sortie de route, la voiture est **replacée automatiquement** avec le bouton de respawn du jeu (Triangle de la manette = Y de la manette virtuelle), puis la vision vérifie qu'elle est bien revenue sur la route. L'agent peut donc s'entraîner longtemps sans surveillance.
+
+### Mise en route
+
+```
+uv run python debug_vision.py     # 1. Vérifier ce que la vision détecte (q pour quitter)
+uv run python calibrate.py        # 2. Mesurer la route et l'échelle de vitesse -> rl_calibration.json
+uv run python train_rl.py         # 3. Entraîner (Entrée = pause, Échap = arrêt)
+uv run python play_rl.py          # 4. Faire conduire le modèle appris (model_rl.pth)
+uv run python tests/test_rl.py    # Tests, sans le jeu
+```
+
+`train_rl.py --sim` lance la même chaîne sur un faux jeu intégré, pour vérifier que tout tourne sans Slow Roads. Le modèle supervisé n'y saura pas conduire (il a appris sur Slow Roads) : c'est un test de fonctionnement, pas de performance.
+
+### Ce qui reste à valider dans le vrai jeu
+
+- **Le bouton de respawn** : Triangle / touche R d'après des sources non officielles, à vérifier dans les réglages du jeu (`--respawn-button`, `--respawn-mode keyboard`).
+- **Les zones de détection** : calées sur une seule capture. À contrôler avec `debug_vision.py` en conduisant, surtout les barrières.
+- **La mesure de vitesse** : fiable sur le simulateur jusqu'à environ 70 km/h, puis elle sature. `calibrate.py` vérifie que la vitesse mesurée augmente bien dans votre jeu.
+- **L'équilibre des récompenses** : valeurs de départ raisonnables, à ajuster en observant `rl_runs/<session>/progress.png`.

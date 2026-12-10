@@ -11,3 +11,6 @@ wheels/
 .vscode/
 dataset/
 dataset.zip
+
+# Apprentissage par renforcement : journaux et sauvegardes de sessions
+rl_runs/

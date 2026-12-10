@@ -1,0 +1,273 @@
+################################################################################
+# RECAP_RL.txt  -  Récapitulatif de l'ajout "apprentissage par renforcement"
+# Destiné à une IA qui reprend le projet. Dense et factuel à dessein.
+# Langue : français. Identifiants de code, chemins et constantes : tels quels.
+# Dernière mise à jour : 2026-12-10
+################################################################################
+
+## 0. LECTURE RAPIDE (TL;DR)
+- Projet : drAIver2 = IA de conduite pour le jeu Slow Roads (navigateur, Windows), vision seule.
+- AVANT : apprentissage supervisé (clonage de comportement). model.pth (SteeringNet, 481 573 paramètres)
+  prédit UNE sortie : la direction, à partir d'UNE image 128x72. Accélérateur fixe 0.4, frein jamais.
+- AJOUT : apprentissage par renforcement (PPO) qui AFFINE model.pth. Agent à 3 sorties (direction,
+  accélérateur, frein), observation = 4 images empilées, récompenses calculées UNIQUEMENT depuis l'écran.
+- Contrainte de conception non négociable (demandée par l'auteur) : AUCUNE donnée interne du jeu,
+  AUCUNE lecture du compteur de vitesse. Objectif : méthode portable à tout jeu de course.
+- AUCUN fichier existant n'a été modifié, sauf README.md (lignes ajoutées + section 12) et .gitignore
+  (+ ligne `rl_runs/`). Le pipeline supervisé (main.py, train.py, model.py, processing.py, recorder.py) est INTACT.
+- STATUT DE VALIDATION : 20/20 tests passent (simulateur + capture réelle). JAMAIS exécuté dans le vrai jeu.
+  Voir section 9 (non testé) et section 10 (risques) avant de conclure quoi que ce soit sur les performances.
+
+## 1. CONTEXTE HÉRITÉ (à connaître, non modifié)
+- Capture : mss, moniteur 1, rognage du HAUT pour obtenir du 16:9 (crop = h - int(w*9/16)), BGRA->BGR,
+  cv2.resize(INTER_LINEAR) vers 128x72. Cadence 15 FPS (TARGET_FPS).
+- processing.process_frame(img_72x128_BGR) -> float32 (27,128,3) en [0,1], YUV, rognage lignes 26:-19.
+  Le réseau supervisé reçoit permute(2,0,1) -> (3,27,128).
+- model.py SteeringNet : features = Conv(3,24,5,s2,p2) ReLU Conv(24,36,5,s2,p2) ReLU Conv(36,48,3,s2,p1) ReLU
+  Conv(48,64,3,p1) ReLU ; regressor = Flatten Linear(4096,100) ReLU Dropout(0.3) Linear(100,50) ReLU
+  Linear(50,1) Tanh. Clés du state_dict : features.{0,2,4,6}.{weight,bias}, regressor.{1,4,6}.{weight,bias}.
+- Manette : vgamepad VX360Gamepad. direction = left_joystick_float(x), accélérateur = right_trigger_float,
+  frein = left_trigger_float (identique à main.py, reproduit dans rl/windows_io.py).
+- Slow Roads réglé : printemps / plein jour / soleil (settings/). Toute la calibration couleur en dépend.
+- Caméra : poursuite, voiture BLANCHE FIXE au centre-bas de l'image (x 0.34-0.66, y 0.38-0.78).
+  Route = asphalte gris peu saturé ; herbe très saturée jaune-verte ; barrières = clôtures bois SOMBRE brun.
+- dataset/ (non fourni) contient aussi throttle et brake (colonnes du CSV), inutilisés par le supervisé.
+
+## 2. FICHIERS AJOUTÉS (chemins relatifs à la racine du projet)
+rl/__init__.py        Docstring seule.
+rl/config.py          Dataclasses de réglages : VisionConfig, RewardConfig, EnvConfig, PPOConfig + constantes de chemins.
+rl/calibration.py     Calibration (JSON), fit_road_color(), fit_speed().
+rl/vision.py          RoadAnalyzer : masques route/barrière + vitesse par flux optique -> VisionResult.
+rl/reward.py          RewardTracker : récompense par image + règles de fin d'épisode -> RewardResult.
+rl/env.py             DrivingEnv (reset/step), FrameStack, to_model_frame, resolve_pedals, RespawnError.
+rl/policy.py          ActorCritic (+ chirurgie load_supervised), build_policy, save_policy, load_policy.
+rl/ppo.py             RolloutBuffer (GAE), PPO.update.
+rl/trainer.py         collect(), train(), NoControl, journal CSV, courbes, sauvegardes.
+rl/windows_io.py      ScreenGrabber, VirtualGamepad, KeyboardControl, is_pressed. WINDOWS UNIQUEMENT.
+rl/sim.py             SimGame : faux jeu pseudo-3D (tests), expert_action (LIT L'ÉTAT INTERNE, tests seulement).
+train_rl.py           CLI d'entraînement (vrai jeu ou --sim), reprise --resume.
+play_rl.py            Conduite par le modèle RL (équivalent de main.py). WINDOWS UNIQUEMENT.
+calibrate.py          Calibration interactive (couleur route + échelle de vitesse). WINDOWS UNIQUEMENT.
+debug_vision.py       Overlay de la détection : direct écran, --image fichier, ou --sim.
+tests/test_rl.py      20 tests, exécutables sans jeu : `uv run python tests/test_rl.py` (ou pytest).
+RECAP_RL.txt          Ce fichier.
+FICHIERS GÉNÉRÉS À L'EXÉCUTION : rl_calibration.json (calibrate.py), model_rl.pth (meilleur modèle RL),
+rl_runs/<run_AAAAMMJJ_HHMMSS>/{log.csv,progress.png,latest.pt} (ignoré par git).
+Dépendances : AUCUNE nouvelle (matplotlib, mss, numpy, opencv-python, torch, vgamepad déjà dans pyproject.toml).
+Taille : ~2900 lignes Python au total, dont 419 de tests.
+
+## 3. ARCHITECTURE ET FLUX DE DONNÉES
+Une image (15 Hz) dans DrivingEnv.step(action) :
+  action(3) -> resolve_pedals -> pad.send(steer, throttle, brake)
+  -> _wait_tick() (cadence FRAME_TIME) -> screen.grab() : BGR 16:9 pleine résolution
+  -> deux branches depuis CE MÊME cliché :
+       A) to_model_frame : resize 128x72 INTER_LINEAR -> process_frame -> *255 arrondi -> uint8 (27,128,3)
+          -> FrameStack.push
+       B) _vision_frame : resize 320x180 INTER_AREA -> RoadAnalyzer.analyze(frame, t) -> VisionResult
+  -> RewardTracker.step(VisionResult) -> RewardResult(value, terminated, reason, parts)
+  -> retour (obs uint8 (12,27,128), reward, terminated, truncated, info)
+Boucle PPO (rl/trainer.py train) : [collect 1024 images] -> GAE -> PPO.update -> log/sauvegarde -> env.reset().
+Interfaces injectables (permettent le simulateur ET les tests) :
+  screen.grab() -> BGR 16:9 ; pad.send(steering, throttle, brake), pad.respawn(), pad.neutral() ;
+  DrivingEnv(..., clock=, sleep=) : en simulation clock=game.clock, sleep=game.sleep (temps simulé, 0 attente réelle).
+
+### Formes et dtypes (critiques)
+- Image modèle : (27,128,3) uint8, YUV. Pile : (3*N,27,128) uint8, canaux ORDRE = [image la plus ANCIENNE ... la plus RÉCENTE],
+  chaque image = 3 canaux YUV. Image courante = les 3 DERNIERS canaux.
+- Conversion exacte : x.float()/255.0 reproduit bit à bit process_frame (testé : test_uint8_round_trip_is_exact).
+- Action brute (non bornée, échantillon gaussien) : tensor (3,) = [direction, accélérateur, frein].
+  Action jeu = ActorCritic.to_env_action(raw) : direction clip [-1,1], pédales clip [0,1].
+  PPO stocke et réévalue l'action BRUTE (log-prob sur l'échantillon non borné).
+- resolve_pedals(throttle, brake) : si brake > throttle -> (0, brake) sinon (throttle, 0).
+
+## 4. COMPOSANTS EN DÉTAIL
+
+### 4.1 rl/policy.py - ActorCritic
+- ACTEUR : actor_features = conv_stack(3N) (mêmes couches que SteeringNet.features, 1re conv à 3N canaux)
+  + actor_head = Flatten Linear(4096,100) ReLU Linear(100,50) ReLU Linear(50,3). PAS de Dropout (volontaire :
+  rendrait la politique stochastique entre collecte et mise à jour -> log-probs incohérents).
+  Moyennes : direction = tanh(out0), accélérateur = sigmoid(out1), frein = sigmoid(out2).
+  Distribution : Normal(moyenne, std) avec log_std = nn.Parameter(3) indépendant de l'état,
+  init std = (0.10, 0.15, 0.10), plancher min_std=0.02 (clamp du log_std).
+- CRITIQUE : critic_features (conv_stack(3N), init ALÉATOIRE) + critic_head Linear(...,1). Réseau SÉPARÉ de l'acteur.
+  Raison : la valeur ne doit pas déformer les features de l'acteur pré-entraîné.
+- Paramètres : acteur 487 078, critique 486 973. actor_parameters() inclut log_std.
+- load_supervised(state_dict, init_throttle=0.4, init_brake=0.02) = "CHIRURGIE" :
+    features.k  -> actor_features.k (même indice) ; features.0.weight (24,3,5,5) -> actor_features.0.weight (24,3N,5,5)
+    avec les 3 DERNIERS canaux = poids pré-entraînés et TOUS LES AUTRES = 0 ;
+    regressor.1 -> actor_head.1 ; regressor.4 -> actor_head.3 ; regressor.6 (1x50) -> LIGNE 0 de actor_head.5 (3x50) ;
+    lignes 1 et 2 de actor_head.5 : poids 0, biais = logit(0.4) et logit(0.02).
+  GARANTIE VÉRIFIÉE : au démarrage la direction de l'acteur == celle de model.pth, écart 0.0 sur capture réelle,
+  même avec 3 images passées en bruit aléatoire. L'historique est ignoré jusqu'à ce que le RL lui donne du poids.
+- act(x, deterministic=False) -> (raw, logp, value) sous no_grad ; evaluate(x, raw) -> (logp, entropy, value).
+- save_policy(policy, path) écrit {"n_stack","stack_stride","state_dict"} (DIFFÉRENT du model.pth brut).
+  load_policy(path) -> policy en eval(). n_stack ET stack_stride doivent être identiques entre entraînement et jeu.
+
+### 4.2 rl/vision.py - RoadAnalyzer.analyze(frame_bgr_320x180, timestamp) -> VisionResult
+Champs : road_left, road_right, road_score=min(L,R), road_factor, off_road, barrier_ratio, barrier_contact,
+speed_units (flux lissé, non normalisé), speed (normalisé calibration), flow_pixels, road_mask, barrier_mask (debug).
+- ROUTE : conversion Lab (OpenCV, uint8). route = (distance (a,b) à (road_a,road_b) <= road_tol) ET l_min<=L<=l_max,
+  OU "ligne blanche" (L>=150 et chroma neutre <=7, HORS car_box), puis fermeture morphologique 3x3.
+  Défauts mesurés sur la capture réelle : asphalte a=129, b=136 ; herbe a≈115-118, b≈155-162 ; séparation nette.
+- off_road = road_score < offroad_ratio(0.5), où road_score = min(part de route dans wheel_left, wheel_right)
+  (petites zones JUSTE À CÔTÉ des roues arrière). road_factor = clip((score-0.5)/(0.9-0.5),0,1).
+- BARRIÈRE : pixel = (L<95) ET (b-128>14) ET (a-128<-3) = sombre ET chaud (bois). barrier_ratio = max des parts dans
+  barrier_left/barrier_right (zones de contact de part et d'autre de la voiture). contact si >= 0.04.
+  Limite connue : l'herbe très ombrée a une chrominance proche du bois ; toléré car les zones ne voient de l'herbe
+  que si la voiture est déjà hors route (déjà punie).
+- VITESSE : cv2.calcOpticalFlowFarneback sur image grise réduite (flow_scale 0.5) entre l'image précédente et l'actuelle.
+  Pixels retenus : dans flow_roi=(0,0.44,1,0.60) MOINS car_box, ET texture (Sobel |gx|+|gy| > 25).
+  Chaque pixel : dy/hauteur / (y_norm - horizon_y)^2 / dt  (correction de perspective du sol plat : tous les rangs
+  donnent la même vitesse). Médiane -> raw ; lissage EMA 0.5 ; < 60 pixels valides -> la vitesse retombe de 10 %/image.
+  dt = écart réel entre horodatages, borné [0.02, 0.5] s. speed = max(0,(units - speed_floor)/(speed_ref - speed_floor)).
+- reset() OBLIGATOIRE en début d'épisode (efface l'image précédente).
+- Coût mesuré : 3.6 ms/analyse (1 cœur CPU, sandbox).
+
+### 4.3 rl/reward.py - RewardTracker.step(VisionResult) -> RewardResult
+Par image :
+  si off_road : parts.off_road = -offroad_step(1.0)
+  sinon      : parts.speed = speed_weight(1.0) * min(speed, speed_cap 1.2) * road_factor
+               et si hors grâce ET speed < slow_speed(0.25) : parts.slow = -slow_weight(0.5)*(0.25-speed)/0.25
+  si barrier_contact : parts.barrier = -barrier_step(2.0)
+Fin d'épisode (compteurs d'images CONSÉCUTIVES, anti-bruit) :
+  off_road_run >= 10  -> reason "off_road", terminal -10
+  barrier_run  >= 3   -> reason "barrier",  terminal -15
+  stopped_run  >= 45 (speed<0.03, hors grâce) -> reason "stuck", terminal -5
+  Ordre de priorité : off_road > barrier > stuck. grace_frames=20 : pas de malus lenteur ni de "stuck" après respawn.
+Équilibre : la fin d'épisode coûte surtout la récompense future perdue (positive à chaque image), pas la punition seule.
+Mesures sur simulateur (retour par image) : expert 18 m/s = 0.83 ; 10 m/s = 0.53 ; 4 m/s = 0.26 ; immobile = fin "stuck" -0.42 ;
+tout droit à fond jusqu'à la sortie = +4 au total sur 73 images contre +497 pour l'expert sur 600.
+
+### 4.4 rl/env.py - DrivingEnv
+- reset() : pad.neutral ; jusqu'à respawn_retries(3) fois : pad.respawn() ; sleep(1.2 s) ; _is_on_road() (4 images, >=3 avec
+  road_score >= 0.8). Échec -> RespawnError (le trainer attend l'utilisateur). Puis analyzer.reset, reward.reset,
+  n_stack images capturées voiture à l'arrêt pour remplir la pile. Retourne l'observation.
+- step(action borné) -> (obs, reward, terminated, truncated, info). truncated = durée >= max_episode_steps(1000) sans fin
+  naturelle (PAS de punition ; le trainer ajoute gamma*V(s') à la récompense pour amorcer). info : speed, road_score,
+  off_road, barrier_contact, reason, reward_parts, pedals.
+- Cadence : _wait_tick() avance un tick de FRAME_TIME ; si en retard -> lag_count += 1 (et recale si retard > 1 tick).
+- FrameStack(n_stack, stride) : deque de longueur (n-1)*stride+1 ; reset(frame) remplit en répétant la 1re image.
+
+### 4.5 rl/ppo.py et rl/trainer.py
+- RolloutBuffer : obs uint8 conservées (économie RAM, 1024 images ≈ 42 Mo). compute_advantages(last_value,gamma,lam) = GAE,
+  AUCUNE propagation à travers un done (vérifié contre une définition directe + test de mutation).
+- PPO.update(buffer, actor_enabled) : avantages normalisés ; epochs=4, minibatch=128 ; perte clippée eps=0.2 ;
+  critique en Huber (smooth_l1) ; DEUX optimiseurs Adam (acteur lr 3e-5, critique lr 3e-4) ; clip de gradient 0.5 ;
+  arrêt anticipé si KL approx > 1.5*target_kl(0.02) ; entropy_coef=0. Retourne policy_loss, value_loss, kl, clip_fraction,
+  explained_variance, early_stop.
+- ÉCHAUFFEMENT : les critic_warmup_updates(3) premières mises à jour n'entraînent QUE le critique (acteur gelé, vérifié
+  par test et par rejeu identique des rollouts). Le meilleur modèle n'est sauvegardé qu'après l'échauffement.
+- train() : collect -> GAE -> neutral() -> update -> CSV (LOG_FIELDS) + progress.png -> "meilleur" = plus forte récompense
+  moyenne PAR IMAGE du rollout (critère bruité, assumé) -> model_rl.pth ; latest.pt = policy + optimiseurs + update +
+  best_reward + n_stack + stack_stride ; puis env.reset() (voiture replacée après la pause d'apprentissage).
+  Pause (Entrée) : abandonne le rollout en cours (pas de mise à jour), attend, env.reset(). Échap ou Ctrl+C : arrêt propre.
+  RespawnError : message + attente de l'utilisateur (Entrée) puis nouvelle tentative.
+- Une mise à jour ≈ 1024 images ≈ 68 s de conduite + quelques secondes de calcul. 100 mises à jour ≈ 2 h 30.
+
+### 4.6 rl/windows_io.py (non testé ici : Windows + ViGEmBus requis)
+ScreenGrabber.grab() (même rognage que main.py ; crop=max(0,...)). VirtualGamepad.respawn() : bouton
+XUSB_GAMEPAD_<respawn_button> (défaut Y = Triangle PS) 0.15 s, OU touche clavier (keybd_event, défaut R=0x52) si
+respawn_mode="keyboard". KeyboardControl : Entrée = pause/reprise (sur l'appui), Échap = arrêt.
+
+### 4.7 rl/sim.py - SimGame (outil de TEST uniquement)
+Rendu pseudo-3D 320x180 aux couleurs Lab mesurées sur la capture réelle, texture de sol ancrée dans le monde (bruit de valeur
+3 échelles : 8 m, 2 m, 0.5 m) pour que le flux optique ait quelque chose à suivre. Route demi-largeur 3.5 m, clôtures à 3 m du bord,
+caméra à 1.46 m, horizon à 0.32. Physique cinématique simple. Mêmes méthodes que le vrai jeu (grab/send/respawn/neutral/clock/sleep).
+Le modèle supervisé NE SAIT PAS conduire dedans (écart de domaine) : le simulateur valide la plomberie, PAS les performances.
+expert_action(game) lit l'état interne : réservé aux tests, ne JAMAIS l'utiliser comme signal pour l'agent.
+
+## 5. COMMANDES (ordre conseillé, depuis la racine, avec uv)
+  uv run python tests/test_rl.py                 # 20 tests, sans le jeu
+  uv run python debug_vision.py                  # 1. contrôle visuel en direct (q/Échap). Aussi : --image f.png --out o.png ; --sim
+  uv run python calibrate.py                     # 2. 3 phases (arrêt 4 s, lent 8 s, à fond 10 s) -> rl_calibration.json
+  uv run python train_rl.py                      # 3. entraînement. Options : --resume rl_runs/<run>/latest.pt, --updates 200,
+                                                 #    --rollout-steps 1024, --respawn-mode keyboard, --respawn-button Y, --device, --no-calib
+  uv run python train_rl.py --sim --updates 3    #    essai de la chaîne sans le jeu
+  uv run python play_rl.py [--model model_rl.pth]  # 4. conduite par le modèle RL ; Entrée = IA on/off ; flèches = manuel
+train_rl.py REFUSE de démarrer sans rl_calibration.json (sauf --sim ou --no-calib) : échelle de vitesse sinon sans sens.
+
+## 6. DÉCISIONS DE CONCEPTION ET JUSTIFICATIONS
+- PPO écrit à la main (pas stable-baselines3) : environnement temps réel à 15 Hz, pause obligatoire pendant les mises à jour,
+  contrôle total du code, aucune dépendance ajoutée.
+- Acteur et critique séparés + échauffement du critique : un critique aléatoire donne des avantages absurdes qui détruiraient
+  le comportement supervisé dès la 1re mise à jour.
+- Chirurgie à zéro sur les images passées : démarrage identique au modèle supervisé ; l'historique est un gain optionnel appris.
+- Pas de Dropout dans l'acteur RL : cohérence des log-probs.
+- Récompense de vitesse MULTIPLIÉE par road_factor : "vitesse combinée à la détection de la route" (demande de l'auteur) ;
+  donne aussi un léger effet de centrage.
+- Fins d'épisode sur événements persistants (10/3/45 images) : une détection erronée isolée ne coûte pas un épisode.
+- Voiture replacée après CHAQUE mise à jour : l'apprentissage prend du temps et la voiture roulerait sans ordres.
+- Vision classique (Lab, flux optique) et non un réseau : < 5 ms, sans données d'annotation, portable.
+- Vitesse mesurée dans la bande HAUTE du sol (rangs 0.44-0.60) : voir section 7.
+- Ordre des canaux de la pile : plus ancienne -> plus récente (courante en dernier) ; la chirurgie en dépend.
+
+## 7. APPROCHES ESSAYÉES ET ÉCARTÉES (ne pas les rejouer sans raison nouvelle)
+Mesures faites sur SimGame, route droite centrée, 15 FPS, vitesse réelle connue :
+- Estimateur de vitesse : linéaire (rapport à la droite ≈ 1.00) jusqu'à ~14 m/s, 0.95-0.96 à 18 m/s, 0.83-0.86 à 22 m/s,
+  ~0.5 à 26 m/s puis chute (NON MONOTONE au-delà du pic). Cause : le sol proche "zoome" d'~20 % entre deux images à haute vitesse,
+  ce qui viole l'hypothèse de translation du flux optique.
+- Bande de rangs basse (0.50-0.76) : sous-estime déjà à 10 m/s (sol proche lisse, flux biaisé vers 0) -> remplacée par 0.44-0.60.
+- Seuil de texture 8/15/25/40 : aucun effet sur la saturation. Échelle du flux 1.0/0.7/0.5/0.35/0.25/0.18 : aucune ne lève la limite.
+  1.0 est un peu meilleur à 18-22 m/s (1.01 / 0.89) mais ~4x plus coûteux et échoue autant à 26+ ; 0.5 retenu. Pyramides/fenêtre plus grandes (niveaux 4, fenêtre 21) : pas mieux.
+- Texture du simulateur en blocs indépendants : rendait le suivi impossible à haute vitesse (artefact du simulateur) -> remplacée par du bruit lisse multi-échelles.
+- Règle "lignes blanches = route" ajoutée car la ligne centrale pointillée faisait baisser road_score (0.83 à 1 m du centre).
+  Exclusion de car_box ajoutée car la carrosserie blanche était comptée comme route.
+- Lecture du compteur de vitesse : REFUSÉE par l'auteur (non portable d'un jeu à l'autre).
+CONSÉQUENCE : à très haute vitesse la mesure peut plafonner, voire décroître. calibrate.py compare médiane "doucement" et
+"à fond" et avertit si le rapport < 1.3. speed_ref = percentile 95 de la phase "à fond" => la récompense sature vers la vitesse max.
+
+## 8. VÉRIFICATIONS EFFECTUÉES (résultats réels)
+- 20/20 tests (tests/test_rl.py). Tests de MUTATION : inversion du signe de la perte PPO -> test PPO échoue ; fuite de l'historique
+  dans la chirurgie -> test d'équivalence échoue ; GAE traversant les dones -> test GAE échoue. Les tests ont donc des dents.
+- Équivalence acteur RL / model.pth sur la capture réelle : direction 0.514599 des deux côtés (écart 0.0). Pédales 0.400 / 0.020.
+- Capture réelle settings/...142714.png : road_left 1.00, road_right 1.00, off_road False, barrier_ratio 0.000.
+  Masque barrière : couvre poteaux et lisses de la clôture, pas l'herbe ; masque route propre (fuites seulement sur collines
+  lointaines et sur le menu du jeu, hors zones utilisées).
+- Simulateur : off_road détecté dès que la roue atteint le bord (~2.6 m du centre) ; contact barrière détecté pour clôture à
+  <= 2.5 m du centre de la voiture ; aucun faux positif centré.
+- PPO sur problème jouet (contexte -> action cible) : erreur 0.37 -> < 0.05.
+- Boucle complète en simulateur : collecte, respawn auto, GAE, mise à jour, CSV, courbes, sauvegarde, rechargement, reprise
+  --resume (le rollout de la maj 3 reprise == celui de la maj 1 : acteur bien gelé pendant l'échauffement).
+- Vision : 3.6 ms/image ; rendu simulateur ~13 ms ; une maj PPO de 96-192 images en simulateur : 3-7 s sur 1 cœur CPU.
+- Archive d'origine (.rar) : à l'extraction pyproject.toml était VIDE et model.pth TRONQUÉ. Restaurés depuis git HEAD (identiques :
+  préfixe de model.pth vérifié, pyproject 675 o = 709 o en CRLF). Aucun fichier de l'utilisateur n'est modifié par les ajouts.
+
+## 9. NON TESTÉ (à valider dans le vrai jeu, par ordre de priorité)
+1. Bouton de respawn : Triangle (PS) / Y (Xbox) / touche R d'après une source TIERCE non officielle ; remappable dans le jeu.
+   Si faux : RespawnError après 3 tentatives (voulu). Régler EnvConfig.respawn_button / respawn_mode / respawn_key.
+2. Détection barrières : seuils calés sur UNE image fixe. La dynamique (contact réel, clôture hors champ, murets de pierre,
+   arbres, ombres) est inconnue. Utiliser debug_vision.py en conduisant et ajuster VisionConfig.barrier_*.
+3. Zones wheel_*/barrier_*/car_box/flow_roi/horizon_y : fractions déduites d'une capture ; dépendent de la caméra du jeu.
+4. Mesure de vitesse en conditions réelles (textures du vrai jeu, FPS réel). Voir section 7.
+5. Équilibre des récompenses et hyperparamètres PPO : valeurs de départ prudentes, jamais confrontées à l'apprentissage réel.
+6. Temps réel : coût de capture mss plein écran + inférence + analyse sous 66 ms/image ; lag_count dans le CSV le signale.
+7. windows_io.py, play_rl.py, calibrate.py : syntaxe et logique relues mais jamais exécutés (pas de Windows/ViGEmBus ici).
+8. Aucune preuve que le RL AMÉLIORE le modèle : seule la plomberie est validée.
+
+## 10. RISQUES CONNUS ET PIÈGES
+- Détection dépendante des conditions : toute modification de saison/heure/météo exige de relancer calibrate.py.
+- Non-monotonie de l'estimateur de vitesse au-delà de son pic (section 7) : l'agent peut apprendre à ne pas dépasser le pic.
+- "Meilleur modèle" = récompense/image d'un rollout avec bruit d'exploration : critère noisy ; comparer plusieurs sessions.
+- Pause pendant une collecte : le rollout est jeté (pas de mise à jour partielle).
+- Échap arrête l'entraînement ET peut aussi ouvrir le menu du jeu.
+- Écrans ultra-larges : le rognage 16:9 hérité de main.py/recorder.py ne les gère pas (crop borné à 0).
+- Fins de ligne : le dépôt git est en LF, la copie de travail Windows en CRLF ; tous les `git diff` paraissent donc "tout modifié".
+- Un modèle sauvegardé par save_policy n'est PAS un state_dict brut : ne pas le charger avec SteeringNet ni avec main.py.
+- n_stack / stack_stride sont fixés par le modèle (sauvegardés dedans) ; les modifier exige de réentraîner.
+
+## 11. PISTES SUIVANTES (non implémentées)
+- Pré-entraîner accélérateur et frein en supervisé sur dataset/ (colonnes throttle, brake déjà enregistrées) avant le RL,
+  au lieu de les initialiser à 0.4 / 0.02 : exploration moins coûteuse.
+- Terme de lissage de la direction (pénalité sur |direction_t - direction_{t-1}|) : le supervisé reproduit les coups de volant.
+- Récompense de centrage explicite dans la voie ; prise en compte de la distance à la barrière (anticipation) en plus du contact.
+- Mesure de vitesse plus robuste aux grands déplacements (estimation sur deux bandes de rangs, ou suivi de points).
+- Plusieurs mondes (graines de terrain Slow Roads, menu terrain : graine + distance) pour éviter le surapprentissage d'un tracé.
+- Évaluation objective : distance parcourue sans sortie / temps moyen avant sortie sur un ensemble fixe de tracés.
+
+## 12. POUR MODIFIER LE CODE SANS CASSER
+- Tout réglage : rl/config.py (dataclasses). Les constantes de zones sont des FRACTIONS (x0,y0,x1,y1) du cadre 320x180.
+- Changer n_stack : réentraîner (forme de la 1re conv). stack_stride idem.
+- Changer l'ordre des canaux de la pile : réécrire la chirurgie (policy.load_supervised, derniers 3 canaux = image courante).
+- Changer le traitement d'image du modèle : toucher processing.process_frame casse AUSSI le modèle supervisé et le RL.
+- Après toute modification : `uv run python tests/test_rl.py` doit rester à 20/20.
+- Ne pas relire l'état interne du jeu pour la récompense (contrainte de conception). expert_action = tests seulement.
